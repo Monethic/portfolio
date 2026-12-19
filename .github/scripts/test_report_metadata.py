@@ -1,6 +1,11 @@
 """Regression checks for report metadata. All inputs are synthetic."""
 from io import BytesIO
 from unittest import TestCase, main
+from unittest.mock import patch
+from tempfile import TemporaryDirectory
+from pathlib import Path
+import os
+import report_metadata as reports
 
 from PIL import Image, ImageDraw
 
@@ -8,6 +13,22 @@ from report_metadata import classify, sources, webp, directory_icon
 
 
 class MetadataTest(TestCase):
+    def test_share_only_one_consistent_mark_and_ignore_old_empty_cache(self):
+        blob = "1"*40
+        token = {"type":"blob","path":"audit-reports/Smart Contract Audit Report - Blue Whale Token - Final.pdf","sha":blob}
+        chain = {"type":"blob","path":"audit-reports/Blockchain Audit Report - Blue Whale - Final.pdf","sha":"2"*40}
+        old = [{**token,"metadata":{"version":1,"languages":[],"technologies":[]}}]
+        def find(text,path,*_):
+            return (b"example","github") if path==chain["path"] else (None,None)
+        with TemporaryDirectory() as path,patch.dict(os.environ,{"GITHUB_STEP_SUMMARY":path+"/summary"}), \
+             patch.object(reports,"extract",return_value=("Prepared for:\nBlue Whale Association\nDate:\n2026\fScope\nSubstrate","")), \
+             patch.object(reports,"find_logo",side_effect=find):
+            reports.enrich([token,chain],old,Path(path),Path(path))
+            self.assertEqual(token["metadata"]["logo"],chain["metadata"]["logo"])
+            self.assertEqual(token["metadata"]["logoSource"],"same-project")
+            self.assertNotIn("retry",token["metadata"])
+            self.assertEqual(token["metadata"]["technologies"],["Substrate"])
+
     def test_require_unique_name_and_matching_chain_for_directory_logos(self):
         project = {"name":"My Launchpad","chains":["Solana"],"logo":"https://icons.llamao.fi/icons/protocols/my-launchpad"}
         path = "audit-reports/Smart Contract Audit Report - My Launchpad - Final.pdf"

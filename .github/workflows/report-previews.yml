@@ -5,8 +5,10 @@ on:
     branches: [main]
     paths:
       - 'audit-reports/**'
+      - 'README.md'
       - '.github/workflows/report-previews.yml'
       - '.github/scripts/*report_metadata.py'
+      - '.github/scripts/*project_logos.py'
   workflow_dispatch:
   # Recover missed events and retry incomplete previews without a new push.
   schedule:
@@ -116,7 +118,7 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends poppler-utils python3-pil
           fi
-          /usr/bin/python3 -B .github/scripts/test_report_metadata.py
+          /usr/bin/python3 -B -m unittest discover -s .github/scripts -p 'test_*.py'
       - name: Recognize report stacks and project logos
         id: catalog
         env:

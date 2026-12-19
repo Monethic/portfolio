@@ -19,8 +19,10 @@ from urllib.parse import urlsplit
 
 from PIL import Image, UnidentifiedImageError
 
+import project_logos as discovery
+
 VERSION = 1
-TOKEN = os.environ.pop("GH_TOKEN", "")
+
 EXTENSIONS = {
     "Solidity": "sol", "Rust": "rs", "Move": "move", "Go": "go", "TypeScript": "tsx?",
     "JavaScript": "jsx?|mjs|cjs", "Python": "py", "Vyper": "vy", "Cairo": "cairo",
@@ -236,10 +238,6 @@ def download(url):
     raise ValueError("Unexpected redirect")
 
 
-CHAINS = {"Solana","Aptos","Sui","Movement","Stellar","NEAR","Starknet","Blast","Arbitrum",
-          "Optimism","Polygon","Avalanche","Polkadot","TON","Ethereum","Base","BSC"}
-
-
 @cache
 def protocols():
     # One shared public directory per batch. No project names or PDF data are sent.
@@ -253,39 +251,71 @@ def protocols():
 
 def directory_icon(records, path, technologies):
     project = brand(re.sub(r"(?i)^.*?report\s*-\s*", "", Path(path).stem).split(" - ")[0])
-    chains = {brand(name) for name in CHAINS.intersection(technologies)}
-    matches = []
-    for row in records:
-        if not isinstance(row,dict) or brand(str(row.get("name"))) != project or len(project)<4:
-            continue
-        if not isinstance(row.get("chains"),list) or not any(brand(str(c)) in chains for c in row["chains"]):
-            continue
-        icon = row.get("logo")
-        if isinstance(icon,str) and re.fullmatch(r"https://icons\.llamao\.fi/icons/protocols/[a-z0-9_-]{1,120}",icon):
-            matches.append(icon)
-    return matches[0] if len(matches)==1 else None
+    _, images = discovery.directory(records,(project,),technologies)
+    return images[0] if images else None
 
 
-def logo_for(orgs, domains):
+@cache
+def picture(url):
+    try:
+        return download(url)
+    except discovery.NETWORK_FAILURES:
+        return None
+
+
+@cache
+def official_icon(host, identities):
+    return discovery.site_icon(host,identities,webp) or picture("https://www.google.com/s2/favicons?sz=128&domain="+host)
+
+
+@cache
+def portfolio():
+    try:
+        return Path("README.md").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def find_logo(text,path,links,identities,languages,technologies):
+    orgs, domains = sources(text,path,links)
     for org in orgs:
-        try:
-            env = dict(os.environ, GH_HOST="github.com", GH_PROMPT_DISABLED="1")
-            if TOKEN:
-                env["GH_TOKEN"] = TOKEN
-            data = subprocess.check_output(["gh","api","orgs/"+org],env=env,stderr=subprocess.DEVNULL,timeout=10)
-            profile = json.loads(data)
-            if profile.get("type") != "Organization" or profile["login"].lower() != org.lower():
-                continue
-            if type(profile.get("id")) is int and profile["id"] > 0:
-                return download(f"https://avatars.githubusercontent.com/u/{profile['id']}?s=128&v=4"), "github"
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        profile = discovery.github("orgs/"+org)
+        if profile.get("type")!="Organization" or profile.get("login","").lower()!=org.lower():
             continue
+        if type(profile.get("id")) is int and profile["id"]>0:
+            avatar = picture(f"https://avatars.githubusercontent.com/u/{profile['id']}?s=128&v=4")
+            if avatar:
+                return avatar,"github"
+    # Names extracted from PDF links alone never grant direct network access.
     for domain in domains:
-        try:
-            return download("https://www.google.com/s2/favicons?sz=128&domain="+domain), "domain"
-        except (OSError, ValueError):
-            continue
-    return None, None
+        if data:=picture("https://www.google.com/s2/favicons?sz=128&domain="+domain):
+            return data,"domain"
+    if not identities:
+        return None,None
+    for host in discovery.portfolio_sites(portfolio(),identities,languages+technologies):
+        if data:=official_icon(host,identities):
+            return data,"portfolio-site"
+    if discovery.NETWORKS.intersection(technologies):
+        sites, images = discovery.directory(protocols(),identities,technologies)
+        for host in sites:
+            if data:=official_icon(host,identities):
+                return data,"directory-site"
+        for url in images:
+            if data:=picture(url):
+                return data,"directory"
+        for name in identities:
+            url = discovery.token_icon(name,text,technologies)
+            if url and (data:=picture(url)):
+                return data,"token-contract"
+    # Only use the project label from the public filename in GitHub searches.
+    titles = discovery.names(path,"")
+    if titles and (candidate:=discovery.github_candidates(titles[0],technologies)):
+        host, account = candidate
+        if data:=official_icon(host,identities):
+            return data,"github-site"
+        if data:=picture(f"https://avatars.githubusercontent.com/u/{account}?s=128&v=4"):
+            return data,"github-search"
+    return None,None
 
 
 def extract(item):
@@ -305,7 +335,7 @@ def reuse(info, previous, out):
         return False
     key = info.get("logo")
     if not key:
-        return True
+        return False
     if not re.fullmatch(r"[a-f0-9]{64}",key):
         return False
     file = previous / (key+".webp")
@@ -320,44 +350,51 @@ def reuse(info, previous, out):
 
 def enrich(tree, old, previous, out):
     before = {(i["path"],i["sha"]): i.get("metadata") for i in old}
-    logos = {}
+    confirmed, missing = {}, []
     errors = 0
-    for item in tree:
+    # Give new files priority over repeated searches for previously unresolved projects.
+    for item in sorted(tree,key=lambda i:(i["path"],i["sha"]) in before):
         meta = before.get((item["path"],item["sha"]))
-        if reuse(meta,previous,out):
-            item["metadata"] = meta
-            continue
-        try:
-            text, links = extract(item)
-            languages, technologies = classify(text)
-            meta = {"version":VERSION, "languages":languages, "technologies":technologies}
-            item["metadata"] = meta
-            orgs, domains = sources(text,item["path"],links)
-            key = (tuple(orgs),tuple(domains))
-            if key not in logos:
-                logos[key] = logo_for(orgs,domains)
-            data, kind = logos[key]
-            if not data and CHAINS.intersection(technologies):
-                icon = directory_icon(protocols(),item["path"],technologies)
-                if icon:
-                    try:
-                        data, kind = download(icon), "directory"
-                    except (OSError,ValueError):
-                        meta["retry"] = True
-            if data:
-                digest = hashlib.sha256(data).hexdigest()
-                (out / (digest+".webp")).write_bytes(data)
-                meta.update(logo=digest,logoSource=kind)
-            elif orgs or domains:
+        identities = discovery.names(item["path"],"")
+        if not reuse(meta,previous,out):
+            try:
+                raw, links = extract(item)
+                text = clean(raw)
+                languages, technologies = classify(text)
+                meta = {"version":VERSION,"languages":languages,"technologies":technologies}
+                identities = discovery.names(item["path"],text)
+                data, kind = find_logo(text,item["path"],links,identities,languages,technologies)
+                if data:
+                    digest = hashlib.sha256(data).hexdigest()
+                    (out / (digest+".webp")).write_bytes(data)
+                    meta.update(logo=digest,logoSource=kind)
+                else:
+                    meta["retry"] = True
+            except (*discovery.NETWORK_FAILURES,SyntaxError):
+                errors += 1
+                print("::warning::Metadata unavailable for Git blob "+item["sha"])
+                if not meta:
+                    continue
                 meta["retry"] = True
-        except (OSError, ValueError, subprocess.SubprocessError, SyntaxError):
-            errors += 1
-            print("::warning::Metadata unavailable for Git blob "+item["sha"])
+        item["metadata"] = meta
+        if not meta.get("logo"):
+            missing.append((meta,identities))
+        elif meta.get("logoSource")!="same-project":
+            for identity in identities:
+                confirmed.setdefault(identity,set()).add(meta["logo"])
+    # Do not let one ambiguous alias or a chain of inferred matches propagate icons.
+    for meta,identities in missing:
+        choices = set().union(*(confirmed.get(identity,set()) for identity in identities))
+        if len(choices)==1:
+            meta.update(logo=choices.pop(),logoSource="same-project")
+            meta.pop("retry",None)
     with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8") as summary:
         entries = [item.get("metadata",{}) for item in tree]
         detected = sum(bool(m.get("languages") or m.get("technologies")) for m in entries)
         icons = sum(bool(m.get("logo")) for m in entries)
-        summary.write(f"Recognized stacks: {detected}/{len(tree)} · Downloaded logos: {icons} · Extraction errors: {errors}\n")
+        shared = sum(m.get("logoSource")=="same-project" for m in entries)
+        summary.write(f"Recognized stacks: {detected}/{len(tree)} · Logos: {icons}/{len(tree)} "
+                      f"({icons-shared} sourced, {shared} matched across reports) · Extraction errors: {errors}\n")
 
 
 if __name__ == "__main__":
