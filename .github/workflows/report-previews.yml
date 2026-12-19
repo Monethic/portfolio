@@ -1,0 +1,165 @@
+name: Public report previews
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'audit-reports/**'
+      - '.github/workflows/report-previews.yml'
+  workflow_dispatch:
+  # Recover missed events and retry incomplete previews without a new push.
+  schedule:
+    - cron: '17 3 * * *'
+
+concurrency:
+  group: public-report-previews
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      changed: ${{ steps.covers.outputs.changed }}
+      incomplete: ${{ steps.covers.outputs.incomplete }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Load the last published previews if the branch exists
+        run: |
+          if [ -n "$(git ls-remote --heads origin refs/heads/report-previews)" ]; then
+            git fetch --no-tags --depth=1 origin refs/heads/report-previews
+            mkdir -p "$RUNNER_TEMP/previous"
+            git archive FETCH_HEAD | tar -x -C "$RUNNER_TEMP/previous"
+          fi
+      - name: Render only new or changed PDF first pages
+        id: covers
+        shell: bash
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const {createHash} = require('node:crypto');
+          const {execFileSync: run} = require('node:child_process');
+          const previous = path.join(process.env.RUNNER_TEMP, 'previous');
+          const out = path.join(process.env.RUNNER_TEMP, 'previews');
+          fs.mkdirSync(out);
+          const git = (...args) => run('git', args, {encoding:'utf8', maxBuffer:16*1024*1024});
+          const commit = git('rev-parse','HEAD').trim();
+          const files = git('ls-tree','-rz','HEAD','--','audit-reports/').split('\0');
+          const tree = [];
+          const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+          const oldIndex = path.join(previous,'index.json');
+          const old = fs.existsSync(oldIndex) ? JSON.parse(fs.readFileSync(oldIndex)) : {tree:[]};
+          const hashes = new Map(old.tree.map(item => [item.sha,item.preview]));
+          let installed = false, rendered = 0, missing = 0;
+          for (const entry of files) {
+            const match = /^100(?:644|755) blob ([a-f0-9]{40})\t(audit-reports\/[^/\\\x00-\x1f]+\.pdf)$/i.exec(entry);
+            if (!match) continue;
+            const [,sha,file] = match;
+            const item = {type:'blob',path:file,sha};
+            tree.push(item);
+            const name = sha+'.avif';
+            const output = path.join(out,name);
+            const cached = path.join(previous,name);
+            try {
+              if (fs.existsSync(output)) {
+                item.preview = digest(fs.readFileSync(output));
+                continue;
+              }
+              if (fs.existsSync(cached) && fs.lstatSync(cached).isFile()) {
+                const bytes = fs.readFileSync(cached);
+                if (hashes.get(sha) === digest(bytes) && bytes.toString('ascii',4,12)==='ftypavif') {
+                  fs.writeFileSync(output,bytes);
+                  item.preview = hashes.get(sha);
+                  continue;
+                }
+              }
+              if (!installed) {
+                run('sudo',['apt-get','update','-qq'],{stdio:'inherit'});
+                run('sudo',['apt-get','install','-y','--no-install-recommends','poppler-utils','libavif-bin'],{stdio:'inherit'});
+                installed = true;
+              }
+              // Use the Git object ID for every command and generated filename.
+              const png = path.join(process.env.RUNNER_TEMP,sha);
+              const pdf = run('git',['cat-file','blob',sha],{maxBuffer:105*1024*1024});
+              run('pdftoppm',['-f','1','-l','1','-scale-to','1320','-singlefile','-png','-',png],
+                  {input:pdf,timeout:60000,stdio:['pipe','ignore','pipe']});
+              run('avifenc',['-s','6','--min','24','--max','30',png+'.png',output],
+                  {timeout:60000,stdio:'pipe'});
+              const bytes = fs.readFileSync(output);
+              if (bytes.length>512*1024 || bytes.toString('ascii',4,12)!=='ftypavif') throw Error('Invalid AVIF');
+              item.preview = digest(bytes);
+              rendered++;
+            } catch {
+              fs.rmSync(output,{force:true});
+              console.log('::warning::Could not render first page of Git object '+sha);
+              missing++;
+            }
+          }
+          if (!tree.length) throw Error('Report folder is empty. Keeping previous publication.');
+          const changed = rendered>0 || JSON.stringify(tree)!==JSON.stringify(old.tree);
+          fs.writeFileSync(path.join(out,'index.json'),JSON.stringify({version:1,commit,tree})+'\n');
+          fs.appendFileSync(process.env.GITHUB_OUTPUT,'changed='+changed+'\nincomplete='+(missing>0)+'\n');
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+            'Reports: '+tree.length+' · Rendered: '+rendered+' · Missing: '+missing+'\n');
+          NODE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.covers.outputs.changed == 'true'
+        with:
+          name: first-pages
+          path: ${{ runner.temp }}/previews/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: render
+    if: needs.render.outputs.changed == 'true' || needs.render.outputs.incomplete == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.render.outputs.changed == 'true'
+        with:
+          name: first-pages
+          path: generated
+      - name: Publish only AVIF images and the catalog on report-previews
+        if: needs.render.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q -b report-previews published
+          cd published
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          if [ -n "$(git ls-remote --heads origin refs/heads/report-previews)" ]; then
+            git fetch --depth=1 origin refs/heads/report-previews
+            git checkout -q -B report-previews FETCH_HEAD
+            git rm -q --ignore-unmatch -- '*.avif' index.json
+          fi
+          cp ../generated/index.json .
+          git add -- index.json
+          for image in ../generated/*.avif; do
+            [ -f "$image" ] || continue
+            name=$(basename "$image")
+            [[ "$name" =~ ^[0-9a-f]{40}\.avif$ ]] || exit 1
+            cp -- "$image" "$name"
+            git add -- "$name"
+          done
+          if ! git diff --cached --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -qm 'Update first pages of public audit reports'
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin HEAD:refs/heads/report-previews
+          fi
+      - name: Flag incomplete previews for the next run
+        if: needs.render.outputs.incomplete == 'true'
+        run: exit 1
