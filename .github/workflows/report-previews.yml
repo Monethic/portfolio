@@ -1,4 +1,4 @@
-name: Public report previews
+name: Public report previews and metadata
 
 on:
   push:
@@ -6,6 +6,7 @@ on:
     paths:
       - 'audit-reports/**'
       - '.github/workflows/report-previews.yml'
+      - '.github/scripts/*report_metadata.py'
   workflow_dispatch:
   # Recover missed events and retry incomplete previews without a new push.
   schedule:
@@ -24,7 +25,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
-      changed: ${{ steps.covers.outputs.changed }}
+      changed: ${{ steps.catalog.outputs.changed }}
       incomplete: ${{ steps.covers.outputs.incomplete }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -104,14 +105,26 @@ jobs:
             }
           }
           if (!tree.length) throw Error('Report folder is empty. Keeping previous publication.');
-          const changed = rendered>0 || JSON.stringify(tree)!==JSON.stringify(old.tree);
           fs.writeFileSync(path.join(out,'index.json'),JSON.stringify({version:1,commit,tree})+'\n');
-          fs.appendFileSync(process.env.GITHUB_OUTPUT,'changed='+changed+'\nincomplete='+(missing>0)+'\n');
+          fs.appendFileSync(process.env.GITHUB_OUTPUT,'rendered='+(rendered>0)+'\nincomplete='+(missing>0)+'\n');
           fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,
             'Reports: '+tree.length+' · Rendered: '+rendered+' · Missing: '+missing+'\n');
           NODE
+      - name: Prepare PDF text and image tools
+        run: |
+          if ! command -v pdftotext >/dev/null || ! /usr/bin/python3 -c 'from PIL import Image,features; assert features.check("webp")' 2>/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends poppler-utils python3-pil
+          fi
+          /usr/bin/python3 -B .github/scripts/test_report_metadata.py
+      - name: Recognize report stacks and project logos
+        id: catalog
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RENDERED: ${{ steps.covers.outputs.rendered }}
+        run: /usr/bin/python3 -B .github/scripts/report_metadata.py "$RUNNER_TEMP/previous" "$RUNNER_TEMP/previews"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.covers.outputs.changed == 'true'
+        if: steps.catalog.outputs.changed == 'true'
         with:
           name: first-pages
           path: ${{ runner.temp }}/previews/
@@ -131,7 +144,7 @@ jobs:
         with:
           name: first-pages
           path: generated
-      - name: Publish only AVIF images and the catalog on report-previews
+      - name: Publish first pages, sanitized logos and the catalog on report-previews
         if: needs.render.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -143,21 +156,21 @@ jobs:
           if [ -n "$(git ls-remote --heads origin refs/heads/report-previews)" ]; then
             git fetch --depth=1 origin refs/heads/report-previews
             git checkout -q -B report-previews FETCH_HEAD
-            git rm -q --ignore-unmatch -- '*.avif' index.json
+            git rm -q --ignore-unmatch -- '*.avif' '*.webp' index.json
           fi
           cp ../generated/index.json .
           git add -- index.json
-          for image in ../generated/*.avif; do
+          for image in ../generated/*.avif ../generated/*.webp; do
             [ -f "$image" ] || continue
             name=$(basename "$image")
-            [[ "$name" =~ ^[0-9a-f]{40}\.avif$ ]] || exit 1
+            [[ "$name" =~ ^[0-9a-f]{40}\.avif$ || "$name" =~ ^[0-9a-f]{64}\.webp$ ]] || exit 1
             cp -- "$image" "$name"
             git add -- "$name"
           done
           if ! git diff --cached --quiet; then
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git commit -qm 'Update first pages of public audit reports'
+            git commit -qm 'Update public report previews and metadata'
             git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin HEAD:refs/heads/report-previews
           fi
       - name: Flag incomplete previews for the next run
